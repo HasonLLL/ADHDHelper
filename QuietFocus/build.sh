@@ -14,7 +14,7 @@ clang -O2 -Wall -Werror -fobjc-arc -fblocks -framework Foundation GoalTests.m Go
 "$out/testGoal"
 clang -O2 -Wall -Werror -fobjc-arc -fblocks -framework AppKit -framework ApplicationServices \
  -framework AVFoundation -framework Vision -framework CoreMedia -framework CoreVideo \
- -framework QuartzCore Main.m Camera.m Praise.m Guide.m Trial.m Goal.m -o "$app/Contents/MacOS/QuietFocus"
+ -framework QuartzCore Main.m Camera.m Praise.m Guide.m Trial.m History.m Goal.m -o "$app/Contents/MacOS/QuietFocus"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 "$app/Contents/MacOS/QuietFocus" --self-test

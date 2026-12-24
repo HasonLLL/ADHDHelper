@@ -3,6 +3,7 @@
 #import "Praise.h"
 #import "Guide.h"
 #import "Trial.h"
+#import "History.h"
 #import "Rules.h"
 #include <sys/stat.h>
 
@@ -30,10 +31,10 @@ static BOOL active(void){
 }
 static NSString *clockText(NSDate *date,BOOL full){
     NSDateFormatter *fmt=[NSDateFormatter new];
-    fmt.dateFormat=full?@"MM月dd日 HH:mm":@"HH:mm:ss";
+    fmt.dateFormat=full?@"yyyy年MM月dd日 HH:mm":@"HH:mm:ss";
     return [fmt stringFromDate:date];
 }
-// A suspended round holds estimates and goal keywords in memory only.
+// Goal keywords stay in memory even while a round is suspended.
 // It has no timer, desktop sample, camera handle or pending notification.
 @interface QFRound : NSObject {
 @public
@@ -43,15 +44,22 @@ static NSString *clockText(NSDate *date,BOOL full){
     GoalProfile *goal;
     Alignment alignment;
     TrialTiming timing;
-    NSMutableArray *achievements,*events;
-    NSInteger planned,pauses;
-    double elapsed;
+    NSMutableArray *achievements,*events,*returns;
+    NSInteger planned,pauses,resumes;
+    double elapsed,focusSeconds,remindedAt;
+    BOOL duringPause,awaitingReturn,checkpointFailed;
     BOOL sessionTitles,muted,hasTitle,requested,hadCamera,hadDesktop,cameraAvailable;
 }
 -(double)remaining;
 @end
 @implementation QFRound
 -(double)remaining {return MAX(0,60*planned-elapsed);}
+@end
+
+@interface QFReviewMenu:NSMenu
+@property(nonatomic,copy) NSArray *sessions;
+@end
+@implementation QFReviewMenu
 @end
 
 @interface Quiet:NSObject<NSApplicationDelegate,NSMenuDelegate> {
@@ -70,10 +78,11 @@ static NSString *clockText(NSDate *date,BOOL full){
     __weak NSMenu *workMenu;
     NSTimer *timer;
     NSDate *limit;
-    double lastTick;
+    double lastTick,lastCheckpoint;
     Detector *detector;
     NSMutableArray *history;
-    NSString *file,*message;
+    QFHistory *store;
+    NSString *message;
     NSInteger minutes;
     BOOL dots,readingTitles,waiting,dot,testing;
     NSUInteger token;
@@ -81,6 +90,8 @@ static NSString *clockText(NSDate *date,BOOL full){
 -(void)openGuide:(id)sender;
 -(void)chooseStart:(NSMenuItem *)item;
 -(void)requestCamera:(BOOL)camera titles:(BOOL)titles;
+-(void)checkpoint:(QFRound *)task;
+-(void)finish:(id)sender reason:(NSString *)reason;
 -(int)test;
 @end
 @implementation Quiet
@@ -92,10 +103,7 @@ static NSString *clockText(NSDate *date,BOOL full){
     return self;
 }
 -(void)save {
-    if(testing)return;
-    NSData *data=[NSJSONSerialization dataWithJSONObject:history options:0 error:NULL];
-    if(!data||![data writeToFile:file options:NSDataWritingAtomic error:NULL])
-        message=@"记录未能写入磁盘，本次仅保留在内存中";
+    [store save];
 }
 -(void)icon:(BOOL)warning {
     dot=warning;
@@ -109,11 +117,9 @@ static NSString *clockText(NSDate *date,BOOL full){
 }
 -(void)applicationDidFinishLaunching:(NSNotification*)notification {
     NSString *dir=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/QuietFocus"];
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:NULL];
-    file=[dir stringByAppendingPathComponent:@"history.json"];
-    NSData *data=[NSData dataWithContentsOfFile:file];
-    id saved=data?[NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:NULL]:nil;
-    history=[saved isKindOfClass:NSArray.class]?saved:[NSMutableArray new];
+    store=[[QFHistory alloc] initWithDirectory:dir];
+    if(!store){NSLog(@"记录目录不可用或已有另一份静默专注在运行");[NSApp terminate:nil];return;}
+    history=store.rows;
     minutes=50;
     collect=![NSUserDefaults.standardUserDefaults boolForKey:@"DisableTrial"];
     encourage=![NSUserDefaults.standardUserDefaults boolForKey:@"NoPraise"];
@@ -132,8 +138,9 @@ static NSString *clockText(NSDate *date,BOOL full){
         [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(finish:) name:event object:nil];
 }
 -(void)applicationWillTerminate:(NSNotification*)n {
-    while(paused.count)[self finishPaused:nil];
-    [self finish:nil];
+    [self finish:nil reason:@"退出应用"];
+    while(paused.count)[self finishPaused:nil reason:@"退出应用"];
+    if(store.needsAttention)[self save];
 }
 -(void)resetRound {
     current=[QFRound new];
@@ -192,13 +199,16 @@ static NSString *clockText(NSDate *date,BOOL full){
 -(void)endByChoice:(id)sender {
     if(current->begin && encourage && !focus.waiting && NSProcessInfo.processInfo.systemUptime-lastTick<2)
         [self credit:closeRun(&focus,ManualBreak,YES)];
-    [self finish:sender];
+    [self finish:sender reason:@"手动结束"];
 }
 -(void)tick:(id)sender {
     if(!current->begin || (sender && sender!=timer))return;
     double t=NSProcessInfo.processInfo.systemUptime;
-    if(NSDate.date.timeIntervalSince1970>=limit.timeIntervalSince1970||!active()||t-lastTick>10) {
-        [self finish:nil];return;
+    if(NSDate.date.timeIntervalSince1970>=limit.timeIntervalSince1970){
+        [self finish:nil reason:@"计时结束"];return;
+    }
+    if(!active()||t-lastTick>10) {
+        [self finish:nil reason:@"系统中断"];return;
     }
     double dt=t-lastTick;
     if(dt>1.8)tracker=(Tracker){0};
@@ -218,7 +228,12 @@ static NSString *clockText(NSDate *date,BOOL full){
     Seat seat=CameraOff;
     BOOL hit=[detector takeHitWithSeat:&seat];
     BOOL input=(encourage || current->goal) && recentAction(MIN(dt,1.8));
+    NSUInteger eventsBefore=current->events.count,returnsBefore=current->returns.count;
+    NSUInteger awardsBefore=current->achievements.count;
     [self processApp:front.localizedName?:@"" title:title seat:seat phone:hit input:input dt:dt elapsed:current->elapsed+(t-startedAt)];
+    if(t-lastCheckpoint>=30 || eventsBefore!=current->events.count ||
+       returnsBefore!=current->returns.count || awardsBefore!=current->achievements.count)
+        [self checkpoint:current];
 }
 -(void)processApp:(NSString *)name title:(NSString *)title seat:(Seat)seat phone:(BOOL)hit
            input:(BOOL)input dt:(double)dt elapsed:(double)elapsed {
@@ -235,7 +250,9 @@ static NSString *clockText(NSDate *date,BOOL full){
     if(encourage) {
         if(praise.visible && work && topic==Other && input)[praise hide];
         Evidence e={.work=work,.leisure=topic!=Other,.phoneWithHand=hit,.input=input,.seat=seat};
+        double before=focus.seconds;
         Reward reward=focusStep(&focus,e,dt);
+        if(collect)current->focusSeconds+=MAX(0,focus.seconds-before);
         // Avoid congratulating and nudging during the same off-goal episode.
         if(current->goal && !current->muted && activity.match==OffGoal && reward.reason==LeisureBreak && reward.show){
             earnedMinutes=reward.minutes;
@@ -248,8 +265,13 @@ static NSString *clockText(NSDate *date,BOOL full){
         BOOL ready=observeGoal(&current->alignment,activity.match,here && !hit,input,dt);
         if(ready){
             [self record:GoalReminderEvent];
+            current->awaitingReturn=collect;
+            current->remindedAt=elapsed;
             if(!testing)[praise showGoalReminderAfterMinutes:earnedMinutes];
             earnedMinutes=0;
+        }else if(current->awaitingReturn && current->alignment.window.returned>=30){
+            [current->returns addObject:@(lround(elapsed-current->remindedAt))];
+            current->awaitingReturn=NO;
         }
     }
     if(d.logPage)[self record:topic==ShortVideo?@"短视频相关页面 ≥ 90 秒":@"小说相关页面 ≥ 90 秒"];
@@ -276,7 +298,9 @@ static NSString *clockText(NSDate *date,BOOL full){
         current->timing=(TrialTiming){.firstInput=-1};
         current->achievements=[NSMutableArray new];
         current->events=[NSMutableArray new];
-    }
+        current->returns=[NSMutableArray new];
+        current->duringPause=paused.count>0;
+    }else current->resumes++;
     current->requested=camera;
     current->hadCamera|=camera;
     current->hadDesktop|=!camera;
@@ -285,6 +309,7 @@ static NSString *clockText(NSDate *date,BOOL full){
     focus=(Focus){0};tracker=(Tracker){0};earnedMinutes=0;
     limit=[NSDate.date dateByAddingTimeInterval:current.remaining];
     startedAt=lastTick=NSProcessInfo.processInfo.systemUptime;
+    [self checkpoint:current];
     [self icon:NO];
     if(!testing){
         timer=[NSTimer timerWithTimeInterval:1 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
@@ -329,29 +354,60 @@ static NSString *clockText(NSDate *date,BOOL full){
     [detector stop];detector=nil;
     // Preserve lifetime totals, but never join evidence across an interruption.
     current->alignment.window=(GoalWindow){0};
+    current->awaitingReturn=NO;
     tracker=(Tracker){0};
     QFRound *task=current;
     [self resetRound];limit=nil;
     return task;
 }
--(void)saveRound:(QFRound *)task {
+// Used for both the journal and the final review. Never serialize QFRound itself.
+-(NSMutableDictionary *)reviewFor:(QFRound *)task reason:(NSString *)reason {
+    BOOL live=task==current && task->begin!=nil;
+    double elapsed=task->elapsed;
+    if(live)elapsed+=MIN(task.remaining,MAX(0,NSProcessInfo.processInfo.systemUptime-startedAt));
+    NSDate *end=task->stopped?:NSDate.date;
     NSString *mode=@"仅桌面";
     if(task->hadCamera){
         mode=task->hadDesktop?@"部分时段使用摄像头":@"桌面和摄像头";
-        if(!task->cameraAvailable)mode=[mode stringByAppendingString:@" · 相机停止前无有效信号"];
+        if(!live && !task->cameraAvailable)mode=[mode stringByAppendingString:@" · 相机停止前无有效信号"];
     }
     if(task->sessionTitles&&!task->hasTitle)mode=[mode stringByAppendingString:@" · 未取得窗口标题"];
-    NSMutableDictionary *record=[@{@"start":clockText(task->begin,YES),@"end":clockText(task->stopped,NO),
-        @"events":task->events,@"mode":mode,@"achievements":task->achievements?:@[]} mutableCopy];
-    if(task->pauses){
-        record[@"pauses"]=@(task->pauses);
-        record[@"activeSeconds"]=@((NSInteger)task->elapsed);
+    NSMutableDictionary *record=[@{
+        @"id":(task->identifier?:NSUUID.UUID).UUIDString,
+        @"start":clockText(task->begin,YES),@"end":clockText(end,NO),
+        @"startedAt":@((long long)task->begin.timeIntervalSince1970),
+        @"endedAt":@((long long)end.timeIntervalSince1970),
+        @"activeSeconds":@((NSInteger)elapsed),@"endReason":reason,
+        @"events":task->events,@"mode":mode,@"achievements":task->achievements?:@[]
+    } mutableCopy];
+    if(task->pauses)record[@"pauses"]=@(task->pauses);
+    if(collect){
+        NSMutableDictionary *trial=[trialData(task->guideInfo,task->timing,encourage,task->planned?:minutes,
+                                              elapsed,task->goal?&task->alignment:NULL) mutableCopy];
+        trial[@"version"]=NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"development";
+        trial[@"resumes"]=@(task->resumes);
+        trial[@"duringPause"]=@(task->duringPause);
+        if(encourage)trial[@"focusSeconds"]=@((NSInteger)MIN(elapsed,task->focusSeconds));
+        if(task->goal){
+            trial[@"returnSeconds"]=task->returns?:@[];
+            trial[@"muted"]=@(task->muted);
+            trial[@"titlesEnabled"]=@(task->sessionTitles);
+        }
+        record[@"trial"]=trial;
     }
-    if(collect)record[@"trial"]=trialData(task->guideInfo,task->timing,encourage,task->planned?:minutes,
-                                         task->elapsed,task->goal?&task->alignment:NULL);
-    [history insertObject:record atIndex:0];
-    if(history.count>30)[history removeLastObject];
-    [self save];
+    return record;
+}
+-(void)checkpoint:(QFRound *)task {
+    if(!store || !task->begin)return;
+    lastCheckpoint=NSProcessInfo.processInfo.systemUptime;
+    NSMutableDictionary *record=[self reviewFor:task reason:@"意外中断"];
+    record[@"interrupted"]=@YES;
+    task->checkpointFailed=![store checkpoint:record];
+}
+-(void)saveRound:(QFRound *)task reason:(NSString *)reason {
+    NSMutableDictionary *record=[self reviewFor:task reason:reason];
+    if(store)[store finish:record];
+    else [history insertObject:record atIndex:0]; // In-memory simulations.
 }
 -(void)pauseFocus:(id)sender {
     if(!current->begin || waiting || guide)return;
@@ -360,7 +416,8 @@ static NSString *clockText(NSDate *date,BOOL full){
     if(task.remaining>0){
         task->pauses++;
         [paused addObject:task];
-    } else [self saveRound:task];
+        [self checkpoint:task];
+    } else [self saveRound:task reason:@"计时结束"];
     [self icon:NO];
 }
 -(void)changeTask:(id)sender {
@@ -385,18 +442,24 @@ static NSString *clockText(NSDate *date,BOOL full){
     if([self startSegment:task camera:camera])[paused removeObjectIdenticalTo:task];
 }
 -(void)finishPaused:(NSMenuItem *)sender {
+    [self finishPaused:sender reason:@"暂停后结束"];
+}
+-(void)finishPaused:(NSMenuItem *)sender reason:(NSString *)reason {
     QFRound *task=[self taskForItem:sender];
     if(!task)return;
     message=nil;
     [paused removeObjectIdenticalTo:task];
-    [self saveRound:task];
+    [self saveRound:task reason:reason];
     [self icon:NO];
 }
 -(void)finish:(id)sender {
+    [self finish:sender reason:@"系统中断"];
+}
+-(void)finish:(id)sender reason:(NSString *)reason {
     [guide cancel];
     token++;waiting=NO;
     if(praise.reminding || ![sender isKindOfClass:NSMenuItem.class])[praise hide];
-    if(current->begin)[self saveRound:[self stopSegment]];
+    if(current->begin)[self saveRound:[self stopSegment] reason:reason];
     else [self resetRound];
     [self icon:NO];
 }
@@ -419,11 +482,19 @@ static NSString *clockText(NSDate *date,BOOL full){
 -(void)toggleTitle:(id)sender {readingTitles=!readingTitles;}
 -(void)muteGoal:(id)sender {
     current->muted=YES;
+    current->awaitingReturn=NO;
+    [self checkpoint:current];
     if(praise.reminding)[praise hide];
 }
 -(void)mark:(NSMenuItem*)item {
     NSMutableDictionary *event=item.representedObject;
     event[@"label"]=item.title;[self save];
+}
+-(void)rate:(NSMenuItem*)item {
+    NSMutableDictionary *trial=item.representedObject;
+    if([item.title isEqual:@"未评价"])[trial removeObjectForKey:@"feedback"];
+    else trial[@"feedback"]=item.title;
+    [self save];
 }
 -(void)erase:(id)sender {[history removeAllObjects];[self save];}
 -(NSMenuItem*)add:(NSMenu*)menu text:(NSString*)title action:(SEL)action {
@@ -434,10 +505,8 @@ static NSString *clockText(NSDate *date,BOOL full){
     NSMenuItem *i=[self add:menu text:title action:NULL];
     i.submenu=[NSMenu new];return i.submenu;
 }
--(void)review:(NSMenu*)menu {
-    NSMenu *list=[self sub:menu text:@"回顾记录"];
-    if(!history.count)[self add:list text:@"结束一次记录后在这里回看" action:NULL];
-    for(NSDictionary *session in history){
+-(void)reviewRows:(NSArray *)rows inMenu:(NSMenu *)list {
+    for(NSDictionary *session in rows){
         NSArray *items=session[@"events"];
         NSString *name=[NSString stringWithFormat:@"%@ – %@　%lu 条线索",session[@"start"],session[@"end"],(unsigned long)items.count];
         NSMenu *one=[self sub:list text:name];
@@ -458,6 +527,52 @@ static NSString *clockText(NSDate *date,BOOL full){
                 NSMenuItem *choice=[self add:entry text:label action:@selector(mark:)];
                 choice.representedObject=e;choice.state=[label isEqual:e[@"label"]]?NSControlStateValueOn:NSControlStateValueOff;
             }
+        }
+        if(session[@"endReason"]){
+            NSInteger duration=[session[@"activeSeconds"] integerValue];
+            NSString *text=session[@"pauses"]?session[@"endReason"]:
+                [NSString stringWithFormat:@"%@ · 记录 %ld 分 %02ld 秒",session[@"endReason"],
+                 (long)(duration/60),(long)(duration%60)];
+            [self add:one text:text action:NULL];
+        }
+        NSDictionary *trial=session[@"trial"];
+        if(trial[@"focusSeconds"]){
+            NSInteger seconds=[trial[@"focusSeconds"] integerValue];
+            [self add:one text:[NSString stringWithFormat:@"估计投入 %ld 分 %02ld 秒 · 最长一段 %@ 秒",
+                (long)(seconds/60),(long)(seconds%60),trial[@"longest"]] action:NULL];
+        }
+        if(trial){
+            NSString *rating=trial[@"feedback"]?:@"未评价";
+            NSMenu *feedback=[self sub:one text:[@"这轮工具的作用 · " stringByAppendingString:rating]];
+            for(NSString *label in @[@"有帮助",@"没明显影响",@"打断了我",@"未评价"]){
+                NSMenuItem *choice=[self add:feedback text:label action:@selector(rate:)];
+                choice.representedObject=trial;
+                choice.state=[label isEqual:rating];
+            }
+        }
+    }
+}
+-(void)review:(NSMenu*)menu {
+    NSMenu *list=[self sub:menu text:@"回顾记录"];
+    if(!history.count)[self add:list text:@"结束一次记录后在这里回看" action:NULL];
+    NSUInteger recent=MIN(20,history.count);
+    [self reviewRows:[history subarrayWithRange:NSMakeRange(0,recent)] inMenu:list];
+    if(history.count>recent){
+        NSMenu *archive=[self sub:list text:@"更早的记录"];
+        NSMutableDictionary *months=[NSMutableDictionary new];
+        for(NSUInteger i=recent;i<history.count;i++){
+            NSDictionary *row=history[i];
+            NSString *date=row[@"start"];
+            NSString *key=row[@"startedAt"] && date.length>=8?[date substringToIndex:8]:@"早期版本";
+            if(!months[key])months[key]=[NSMutableArray new];
+            [months[key] addObject:row];
+        }
+        for(NSString *key in [months.allKeys sortedArrayUsingSelector:@selector(compare:)].reverseObjectEnumerator){
+            QFReviewMenu *page=[QFReviewMenu new];
+            page.sessions=months[key];page.delegate=self;
+            [self add:page text:@"回顾" action:NULL];
+            NSString *title=[NSString stringWithFormat:@"%@ · %lu 轮",key,(unsigned long)page.sessions.count];
+            [self add:archive text:title action:NULL].submenu=page;
         }
     }
     if(history.count){
@@ -495,8 +610,14 @@ static NSString *clockText(NSDate *date,BOOL full){
 }
 -(void)menuNeedsUpdate:(NSMenu*)menu {
     [menu removeAllItems];
+    if([menu isKindOfClass:QFReviewMenu.class]){
+        [self reviewRows:((QFReviewMenu *)menu).sessions inMenu:menu];return;
+    }
     if(menu==workMenu){[self listWorkApps:menu];return;}
     [self add:menu text:@"静默专注" action:NULL];
+    BOOL saveWarning=store.needsAttention || current->checkpointFailed;
+    for(QFRound *task in paused)saveWarning|=task->checkpointFailed;
+    if(saveWarning)[self add:menu text:@"部分记录读写异常，请检查本地记录目录" action:NULL];
     if(message)[self add:menu text:message action:NULL];
     if(guide){
         [self add:menu text:@"继续开始前的引导" action:@selector(openGuide:)];
@@ -564,6 +685,7 @@ static NSString *clockText(NSDate *date,BOOL full){
         [self review:menu];
         NSMenu *trial=[self sub:menu text:@"试用分析"];
         [self add:trial text:@"记录本机试用数据" action:@selector(toggleTrial:)].state=collect;
+        [self add:trial text:@"记录仅保存在本机，保留到手动删除" action:NULL];
         [trial addItem:NSMenuItem.separatorItem];
         for(NSString *line in trialSummary(history))[self add:trial text:line action:NULL];
         [trial addItem:NSMenuItem.separatorItem];
@@ -664,6 +786,121 @@ static NSString *clockText(NSDate *date,BOOL full){
     [self applicationWillTerminate:[NSNotification notificationWithName:NSApplicationWillTerminateNotification object:NSApp]];
     NSCAssert(!paused.count && !current->begin && history.count==3 && !history[0][@"trial"],@"quit finalizes held tasks once with opt-out honored");
     puts("PASS  timer stopped, unavailable camera, desktop fallback and quit");
+}
+-(void)testHistory {
+    NSString *dir=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSFileManager *fm=NSFileManager.defaultManager;
+    store=[[QFHistory alloc] initWithDirectory:dir];
+    NSCAssert(store && !store.needsAttention,@"isolated history");
+    NSCAssert(![[QFHistory alloc] initWithDirectory:dir],@"do not recover an active app's journal");
+    history=store.rows;
+    minutes=50;collect=YES;encourage=YES;
+    for(int i=0;i<35;i++){
+        [self requestCamera:NO titles:NO];
+        startedAt-=60;
+        [self endByChoice:nil];
+    }
+    NSString *oldest=history.lastObject[@"id"];
+    store=nil;
+    store=[[QFHistory alloc] initWithDirectory:dir];
+    history=store.rows;
+    NSCAssert(history.count==35 && [history.lastObject[@"id"] isEqual:oldest],@"keep more than 30 after restart");
+    NSMenu *menu=[NSMenu new];
+    [self menuNeedsUpdate:menu];
+    NSMenu *list=[menu itemWithTitle:@"回顾记录"].submenu;
+    NSMenu *archive=[list itemWithTitle:@"更早的记录"].submenu;
+    NSMenu *month=[archive itemAtIndex:0].submenu;
+    [self menuNeedsUpdate:month];
+    NSCAssert(month.numberOfItems>0,@"older reviews remain accessible");
+    NSMenu *rating=[[[month itemAtIndex:0] submenu] itemWithTitle:@"这轮工具的作用 · 未评价"].submenu;
+    [self rate:[rating itemWithTitle:@"打断了我"]];
+    NSArray *saved=[QFHistory readCompleted:dir];
+    NSCAssert([[[saved valueForKey:@"trial"] valueForKey:@"feedback"] containsObject:@"打断了我"],@"rating persisted");
+    puts("PASS  35 rounds retained, older reviews, optional feedback, single writer");
+
+    current->goal=[GoalProfile goal:@"项目 Atlas" first:@"NEVER_STORE"];
+    current->guideInfo=@{@"prep":@15,@"game":@YES,@"text":@"NEVER_STORE"};
+    [self requestCamera:NO titles:YES];
+    for(int i=1;i<=120;i++)
+        [self processApp:@"Pages" title:@"项目 Venus" seat:CameraOff phone:NO input:YES dt:1 elapsed:i];
+    for(int i=121;i<=150;i++)
+        [self processApp:@"Pages" title:@"项目 Atlas" seat:CameraOff phone:NO input:YES dt:1 elapsed:i];
+    startedAt-=150;
+    [self pauseFocus:nil];
+    [self resumeFocus:nil];
+    for(int i=151;i<=195;i++)
+        [self processApp:@"Pages" title:@"项目 Atlas" seat:CameraOff phone:NO input:YES dt:1 elapsed:i];
+    startedAt-=45;
+    [self endByChoice:nil];
+    NSDictionary *trial=history[0][@"trial"];
+    NSCAssert([trial[@"focusSeconds"] intValue]==75 && [trial[@"longest"] intValue]==45 &&
+              [trial[@"duration"] intValue]==195 && [trial[@"resumes"] intValue]==1,@"segment totals");
+    NSCAssert([trial[@"returnSeconds"] isEqual:@[@30]],@"one confirmed return");
+    NSString *report=[trialSummary(history) componentsJoinedByString:@" "];
+    NSCAssert([report containsString:@"36 轮"] && [report containsString:@"打断 1 次"] &&
+              [report containsString:@"1 / 1 次"] && [report containsString:@"1 分 15 秒"],@"actual summary");
+    puts("PASS  measured time across pauses and a sustained return after a reminder");
+
+    current->goal=[GoalProfile goal:@"项目 Atlas" first:@"NEVER_STORE"];
+    [self requestCamera:NO titles:YES];
+    for(int i=1;i<=120;i++)
+        [self processApp:@"Pages" title:@"项目 Venus" seat:CameraOff phone:NO input:YES dt:1 elapsed:i];
+    startedAt-=120;
+    [self pauseFocus:nil];
+    [self requestCamera:NO titles:NO];
+    startedAt-=33;
+    [self checkpoint:current];
+    NSCAssert([QFHistory readCompleted:dir].count==36,@"incomplete rows are not completed");
+    NSArray *files=[fm contentsOfDirectoryAtPath:dir error:NULL];
+    NSCAssert(files.count==3,@"one progress file for each live or paused round");
+    for(NSString *name in files){
+        NSString *path=[dir stringByAppendingPathComponent:name];
+        NSString *json=[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+        for(NSString *secret in @[@"Atlas",@"Venus",@"NEVER_STORE",@"Pages"])
+            NSCAssert(![json containsString:secret],@"no task, title or app in journal or archive");
+        NSCAssert(([[fm attributesOfItemAtPath:path error:NULL] filePosixPermissions]&077)==0,@"private files");
+    }
+    // Simulate the process disappearing without the normal termination callback.
+    [paused removeAllObjects];[self resetRound];store=nil;
+    store=[[QFHistory alloc] initWithDirectory:dir];history=store.rows;
+    NSCAssert(history.count==38 && [history[0][@"interrupted"] boolValue] && [history[1][@"interrupted"] boolValue] &&
+              [history[0][@"activeSeconds"] intValue]+[history[1][@"activeSeconds"] intValue]==153,@"last checkpoints retained");
+    NSCAssert(!current->begin && !detector && !timer && !paused.count,@"never resume monitoring after recovery");
+    report=[trialSummary(history) componentsJoinedByString:@" "];
+    NSCAssert([report containsString:@"意外中断 2 轮"] && [report containsString:@"共 36 轮"],@"no bias from incomplete trials");
+    NSCAssert([store checkpoint:history[0]],@"simulate crash after archive write but before journal removal");
+    store=nil;store=[[QFHistory alloc] initWithDirectory:dir];history=store.rows;
+    NSCAssert(history.count==38 && [fm contentsOfDirectoryAtPath:dir error:NULL].count==1,@"idempotent recovery");
+    [self clearTrial:nil];
+    for(NSDictionary *row in [QFHistory readCompleted:dir])NSCAssert(!row[@"trial"],@"erase only trial data");
+    [self erase:nil];
+    NSCAssert(![QFHistory readCompleted:dir].count,@"erase all history");
+    collect=NO;
+    [self requestCamera:NO titles:NO];
+    [self endByChoice:nil];
+    NSCAssert(![QFHistory readCompleted:dir][0][@"trial"],@"opt-out survives writes");
+    store=nil;
+    puts("PASS  on-disk recovery, deduplication, private fields, opt-out, erasure");
+    NSString *path=[dir stringByAppendingPathComponent:@"history.json"];
+    NSData *legacy=[NSJSONSerialization dataWithJSONObject:@[@{@"start":@"01月01日 10:00",
+        @"end":@"10:20:00",@"mode":@"仅桌面",@"events":@[],@"achievements":@[]}] options:0 error:NULL];
+    [legacy writeToFile:path atomically:YES];
+    store=[[QFHistory alloc] initWithDirectory:dir];history=store.rows;
+    [self requestCamera:NO titles:NO];[self endByChoice:nil];
+    NSCAssert([QFHistory readCompleted:dir].count==2 && !history[1][@"id"],@"keep unversioned reviews");
+    store=nil;
+    NSData *broken=[@"[" dataUsingEncoding:NSUTF8StringEncoding];
+    [broken writeToFile:path atomically:YES];
+    store=[[QFHistory alloc] initWithDirectory:dir];history=store.rows;
+    [self requestCamera:NO titles:NO];[self endByChoice:nil];
+    NSCAssert(store.needsAttention && [[NSData dataWithContentsOfFile:path] isEqual:broken],@"never overwrite unreadable data");
+    store=nil;
+    [legacy writeToFile:path atomically:YES];
+    store=[[QFHistory alloc] initWithDirectory:dir];
+    NSCAssert(store.rows.count==2 && !store.rows[0][@"interrupted"],@"retain final review across failed writes");
+    store=nil;
+    [fm removeItemAtPath:dir error:NULL];
+    puts("PASS  legacy reviews, unreadable archive protection and write retry");
 }
 -(int)test {
     testing=YES;
@@ -776,6 +1013,7 @@ static NSString *clockText(NSDate *date,BOOL full){
     NSCAssert(!earnedMinutes && current->alignment.reminders==1 && [current->achievements isEqual:@[@31]],@"keep the credit with one nudge");
     [self finish:nil];
     [self testBreaks];
+    [self testHistory];
     puts("PASS  one combined message after a productive stretch");
     puts("PASS  independent controls, no titles by default, camera gaps, mute, cancellation");
     puts("PASS  simulated alignment, one reminder, session cleanup, private history");
@@ -787,11 +1025,10 @@ int main(int argc,char**argv){
     @autoreleasepool{
         umask(0077);
         if(argc==2 && !strcmp(argv[1],"--trial-summary")){
-            NSString *path=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/QuietFocus/history.json"];
-            NSData *raw=[NSData dataWithContentsOfFile:path];
-            id rows=raw?[NSJSONSerialization JSONObjectWithData:raw options:0 error:NULL]:nil;
-            if(raw&&![rows isKindOfClass:NSArray.class])return 2;
-            for(NSString *line in trialSummary(rows?:@[]))puts(line.UTF8String);
+            NSString *path=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/QuietFocus"];
+            NSArray *rows=[QFHistory readCompleted:path];
+            if(!rows)return 2;
+            for(NSString *line in trialSummary(rows))puts(line.UTF8String);
             return 0;
         }
         if(argc==2 && !strcmp(argv[1],"--request-guide")){

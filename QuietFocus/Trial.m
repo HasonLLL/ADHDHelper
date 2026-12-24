@@ -24,6 +24,7 @@ NSDictionary *trialData(NSDictionary *guide, TrialTiming timing, BOOL measured,
 }
 
 static NSString *elapsedText(NSInteger seconds) {
+    if(seconds>=3600)return [NSString stringWithFormat:@"%ld 小时 %02ld 分",(long)(seconds/3600),(long)(seconds%3600/60)];
     if(seconds<60)return [NSString stringWithFormat:@"%ld 秒",(long)seconds];
     return [NSString stringWithFormat:@"%ld 分 %02ld 秒",(long)(seconds/60),(long)(seconds%60)];
 }
@@ -45,10 +46,36 @@ NSArray<NSString *> *trialSummary(NSArray *history) {
     NSMutableArray *work[2]={ [NSMutableArray new],[NSMutableArray new] };
     int count[2]={0},eligible[2]={0},achieved[2]={0},fast[2]={0},games=0,unmeasured=0;
     int distracted=0,thinking=0,mistakes=0,rest=0;
+    NSInteger rounds=0,interrupted=0,active=0,focused=0,measured=0;
+    NSInteger pauses=0,resumes=0,switches=0,trackedReminders=0;
+    NSInteger useful=0,neutral=0,disruptive=0;
+    NSInteger phone=0,reviewedPhone=0,phoneErrors=0;
+    NSMutableArray *returns=[NSMutableArray new];
     NSMutableDictionary *totals=[NSMutableDictionary new];
     for(NSDictionary *session in history) {
         NSDictionary *t=session[@"trial"];
         if(!t)continue;
+        if([session[@"interrupted"] boolValue]){interrupted++;continue;}
+        rounds++;active+=[t[@"duration"] integerValue];
+        if(t[@"focusSeconds"]){measured++;focused+=[t[@"focusSeconds"] integerValue];}
+        pauses+=[session[@"pauses"] integerValue];
+        resumes+=[t[@"resumes"] integerValue];
+        switches+=[t[@"duringPause"] boolValue];
+        NSString *feedback=t[@"feedback"];
+        useful+=[feedback isEqual:@"有帮助"];
+        neutral+=[feedback isEqual:@"没明显影响"];
+        disruptive+=[feedback isEqual:@"打断了我"];
+        for(NSDictionary *event in session[@"events"]){
+            if(![event[@"kind"] isEqual:@"手和疑似手机持续同框"])continue;
+            phone++;
+            NSString *label=event[@"label"];
+            if(label && ![label isEqual:@"待回看"])reviewedPhone++;
+            if([label isEqual:@"识别有误"])phoneErrors++;
+        }
+        if(t[@"returnSeconds"]){
+            trackedReminders+=[t[@"alignment"][@"reminders"] integerValue];
+            [returns addObjectsFromArray:t[@"returnSeconds"]];
+        }
         if(t[@"alignment"]){
             for(NSDictionary *event in session[@"events"]){
                 if(![event[@"kind"] isEqual:GoalReminderEvent])continue;
@@ -77,9 +104,22 @@ NSArray<NSString *> *trialSummary(NSArray *history) {
             achieved[g]+=[t[@"longest"] integerValue]>=1800;
         }
     }
-    if(!count[0]&&!count[1]&&!unmeasured)
-        return @[@"还没有试用记录。结束一轮后再来看看。"];
+    if(interrupted)[lines addObject:[NSString stringWithFormat:@"意外中断 %ld 轮已保留，未计入比较",(long)interrupted]];
+    if(!rounds)return interrupted?lines:@[@"还没有试用记录。结束一轮后再来看看。"];
+    [lines addObject:[NSString stringWithFormat:@"共 %ld 轮 · 扣除暂停后记录 %@",(long)rounds,elapsedText(active)]];
+    if(measured)[lines addObject:[NSString stringWithFormat:@"其中 %ld 轮估计投入合计 %@",(long)measured,elapsedText(focused)]];
+    if(pauses||switches)[lines addObject:[NSString stringWithFormat:@"暂停 %ld 次 · 继续 %ld 次 · 切入新任务 %ld 次",
+        (long)pauses,(long)resumes,(long)switches]];
+    if(useful+neutral+disruptive)[lines addObject:[NSString stringWithFormat:@"本人评价 · 有帮助 %ld 次，没明显影响 %ld 次，打断 %ld 次",
+        (long)useful,(long)neutral,(long)disruptive]];
+    if(phone)[lines addObject:[NSString stringWithFormat:@"疑似手机 %ld 次 · 已标注 %ld 次，其中识别有误 %ld 次",
+        (long)phone,(long)reviewedPhone,(long)phoneErrors]];
     if(totals.count)[lines addObjectsFromArray:alignmentSummary(totals)];
+    if(trackedReminders){
+        [lines addObject:[NSString stringWithFormat:@"提醒后再次检测到相关操作 %lu / %ld 次（连续约 30 秒）",
+            (unsigned long)returns.count,(long)trackedReminders]];
+        if(returns.count)[lines addObject:[NSString stringWithFormat:@"  从提醒到检测达标的中位数 %@",elapsedText(median(returns))]];
+    }
     if(distracted+thinking+mistakes+rest){
         [lines addObject:[NSString stringWithFormat:@"本人标注  ·  确实分心 %d 次，思考或工作 %d 次",distracted,thinking]];
         [lines addObject:[NSString stringWithFormat:@"  主动休息 %d 次，识别有误 %d 次",rest,mistakes]];

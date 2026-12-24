@@ -4,8 +4,8 @@
 <key>CFBundleName</key><string>静默专注</string>
 <key>CFBundleDisplayName</key><string>静默专注</string>
 <key>CFBundleIdentifier</key><string>local.adhdhelper.QuietFocus</string>
-<key>CFBundleVersion</key><string>5</string>
-<key>CFBundleShortVersionString</key><string>0.5</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>0.6</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
