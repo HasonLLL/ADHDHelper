@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>QuietFocus</string>
+<key>CFBundleName</key><string>静默专注</string>
+<key>CFBundleDisplayName</key><string>静默专注</string>
+<key>CFBundleIdentifier</key><string>local.adhdhelper.QuietFocus</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.5</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>NSCameraUsageDescription</key><string>手动选择摄像头模式后，在本机估计手机与手是否同时出现。启用鼓励或目标提醒时也会估计是否离席。不会保存画面或录音。</string>
+</dict></plist>
